@@ -3,6 +3,7 @@
 namespace Stanford\GoogleStorage;
 
 require_once "emLoggerTrait.php";
+require_once "UploadGuard.php";
 #require __DIR__ . '/vendor/autoload.php';
 
 # Imports the Google Cloud client library
@@ -35,6 +36,7 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
 {
 
     use emLoggerTrait;
+    use UploadGuard;
 
 
     /**
@@ -109,39 +111,20 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
     }
 
 
+    /**
+     * Save uploaded files to the field they were uploaded for. Call authorizeUploadRequest() first.
+     */
     public function saveRecord()
     {
-        if (isset($_GET['record_id']) && $_GET['record_id'] != '') {
-            $recordId = htmlspecialchars($_GET['record_id']);
-        } else {
-            $recordId = (\REDCap::reserveNewRecordId($this->getProjectId()));
+        if ($this->isAutoSaveDisabled()) {
+            throw new UploadAccessException('Auto-save is turned off. Submit the form to save the file.');
         }
-        $data[\REDCap::getRecordIdField()] = $recordId;
-        $filesPath = json_decode($_GET['files_path'], true);
-        foreach ($filesPath as $field => $item) {
-            $data[$field] = $item;
-            $form = $this->getFieldInstrument($field);
-        }
-        $this->setEventId(filter_var($_GET['event_id'], FILTER_SANITIZE_NUMBER_INT));
-        $data['redcap_event_name'] = $this->getProject()->getUniqueEventNames($this->getEventId());
-        if ($this->getProject()->isRepeatingForm($this->getEventId(), $form)) {
-            $data['redcap_repeat_instance'] = filter_var($_GET['instance_id'], FILTER_SANITIZE_NUMBER_INT);
-            $data['redcap_repeat_instrument'] = $form;
-        }
-
-        $response = \REDCap::saveData($this->getProjectId(), 'json', json_encode(array($data)));
-        if (empty($response['errors'])) {
-            $this->setRecord($recordId);
-            $this->prepareDownloadLinks();
-            $this->uploadLogFile((defined('USERID')?USERID:'[survey-respondent]'), $this->getRecordId(), $data['redcap_event_name'], $field, $filesPath);
-            return array('status' => 'success', 'links' => $this->getDownloadLinks());
-        } else {
-            if (is_array($response['errors'])) {
-                throw new \Exception(implode(",", $response['errors']));
-            } else {
-                throw new \Exception($response['errors']);
-            }
-        }
+        $field = $this->requireUploadField($_POST['field_name'] ?? null);
+        $path = $this->requireTicketedPath($field);
+        $value = $this->appendUploadedPath($field, $path);
+        $this->prepareDownloadLinks();
+        $this->uploadLogFile($this->uploadActor(), $this->uploadContext['r'], $this->uploadContext['e'], $field, $path);
+        return array('status' => 'success', 'links' => $this->getDownloadLinks(), 'value' => $value);
     }
 
     private function prepareLogPath($path)
@@ -153,27 +136,20 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
 
     private function getFullPrefix($path)
     {
-        $filePath = explode(',', $path);
-        $match = explode('/', $filePath[0]);
-        $filename = end($match);
-        $path = str_replace($filename, '', $filePath[0]);
-        return $path;
+        return substr($path, 0, strrpos($path, '/') + 1);
     }
 
-    private function uploadLogFile($userId, $recordId, $eventName, $field, $path)
+    private function uploadLogFile($userId, $recordId, $eventId, $field, $path)
     {
-        $logPath = $this->prepareLogPath($path[$field]);
+        $logPath = $this->prepareLogPath($path);
         $signedURL = $this->getGoogleStorageSignedUrl($this->getBucket($field), $logPath);
         $uploadURL = $this->getGoogleStorageSignedUploadUrl($this->getBucket($field), $logPath, 'text/plain');
         $content = file_get_contents($signedURL);
         if ($content == false) {
             $content = "user_id,record_id,event_name,field,path,created_at\n";
         }
-        $links = explode(',', $path[$field]);
-        $time = time();
-        foreach ($links as $link) {
-            $content .= "$userId,$recordId,$eventName,$field,$link,$time\n";
-        }
+        $eventName = $this->getProject()->getUniqueEventNames($eventId);
+        $content .= "$userId,$recordId,$eventName,$field,$path," . time() . "\n";
 
         $curl = curl_init();
         curl_setopt($curl, CURLOPT_URL, $uploadURL);
@@ -189,47 +165,51 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
         curl_close($curl);
     }
 
-    public function redcap_every_page_top()
+    public function redcap_data_entry_form_top($project_id, $record, $instrument, $event_id, $group_id = null, $repeat_instance = 1)
+    {
+        // REDCap passes null until the record is first saved; the page has already checked access to this id.
+        $recordId = (string)$record !== '' ? $record : ($_GET['id'] ?? '');
+        $this->renderUploadClient($recordId, $instrument, $event_id, $repeat_instance, false);
+    }
+
+    public function redcap_survey_page_top($project_id, $record, $instrument, $event_id, $group_id = null, $survey_hash = null, $response_id = null, $repeat_instance = 1)
+    {
+        $this->renderUploadClient($this->getSurveyRecord($record, $survey_hash), $instrument, $event_id, $repeat_instance, true);
+    }
+
+    /**
+     * Print the upload script with a signed token for the record REDCap opened. See UploadGuard.php.
+     */
+    private function renderUploadClient($recordId, $instrument, $eventId, $instanceId, $isSurvey)
     {
         try {
-            $this->setIsSurvey(preg_match("/surveys\/\?s=[a-zA-Z0-9]{10}/m", $_SERVER['REQUEST_URI']));
-            // in case we are loading record homepage load its the record children if existed
-            if ((strpos($_SERVER['SCRIPT_NAME'], 'DataEntry/index.php') !== false || $this->isSurvey()) && $this->getFields()) {
-
-                if (isset($_GET['event_id'])) {
-                    $this->setEventId(filter_var($_GET['event_id'], FILTER_SANITIZE_NUMBER_INT));
-                } else {
-                    $this->setEventId($this->getFirstEventId());
-                }
-
-                if (isset($_GET['instance'])) {
-                    $this->setInstanceId(filter_var($_GET['instance'], FILTER_SANITIZE_NUMBER_INT));
-                }
-
-                $code = \REDCap::getSurveyReturnCode();
-                // do not set the record for surveys
-                if (isset($_GET['id']) and !isset($_GET['s'])) {
-                    $this->setRecordId(htmlspecialchars($_GET['id']));
-                    $this->setRecord(htmlspecialchars($_GET['id']));
-                    $this->prepareDownloadLinks();
-                } elseif (isset($_GET['s'])) {
-                    // survey page check if public survey or record specific
-                    $publicHash = $this->getPublicSurveyHash($this->getProjectId());
-                    if ($publicHash != $_GET['s']) {
-                        $this->setRecordId($_GET['id']);
-                    } elseif(!$this->isAutoSaveDisabled()) {
-                        $this->setRecordId(\REDCap::reserveNewRecordId($this->getProjectId()));
-                    }
-                }
-
-
-                $this->includeFile("src/client.php");
+            if (empty($this->getUploadFields($instrument))) {
+                return;
             }
+            // New respondent on the public survey link: auto-save needs a reserved record id. Without auto-save the
+            // upload only needs its own folder, so don't use up record numbers.
+            $isNew = $isSurvey && $recordId === null;
+            if ($isNew) {
+                $recordId = $this->isAutoSaveDisabled()
+                    ? 'new-' . bin2hex(random_bytes(8))
+                    : \REDCap::reserveNewRecordId($this->getProjectId());
+            }
+            if ((string)$recordId === '') {
+                return;
+            }
+            $this->setIsSurvey($isSurvey);
+            $this->setRecordId((string)$recordId);
+            $this->setEventId((int)$eventId);
+            $this->setInstanceId(max(1, (int)$instanceId));
+            $this->uploadContext = [
+                'r' => (string)$recordId, 'e' => (int)$eventId, 'f' => $instrument, 'i' => max(1, (int)$instanceId),
+                's' => $isSurvey ? 1 : 0, 'n' => $isNew ? 1 : 0, 'u' => $isSurvey ? '' : USERID,
+            ];
+            $this->prepareDownloadLinks();
+            $this->includeFile("src/client.php");
         } catch (\Exception $e) {
-            $this->emError($e->getTrace());
             $this->emError($e->getMessage());
         }
-
     }
 
     /**
@@ -255,52 +235,42 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
         return $files;
     }
 
+    /**
+     * Files to list on the page: stored in the field, belonging to this record, and still in the bucket.
+     */
     public function prepareDownloadLinks()
     {
-        $record = $this->getRecord();
         $links = array();
-        $filesPath = array();
-        foreach ($this->getFields() as $field => $bucket) {
-            if ($this->getProject()->isRepeatingForm($this->getEventId(), $field)) {
-                $instance = isset($_GET['instance']) ? filter_var($_GET['instance'], FILTER_SANITIZE_NUMBER_INT) : filter_var($_POST['instance_id'], FILTER_SANITIZE_NUMBER_INT);
-                $temp = $record[$this->getRecordId()]['repeat_instances'][$this->getEventId()][$field][$instance][$field];
-            } else {
-                $temp = $record[$this->getRecordId()][$this->getEventId()][$field];
+        foreach ($this->getUploadFields($this->uploadContext['f']) as $field => $bucketName) {
+            $bucket = $this->getBucket($field);
+            if (is_null($bucket)) {
+                $this->emDebug("Bucket is null for $field");
+                continue;
             }
-            if ($temp != '') {
-                $filesREDCap = explode(",", $temp);
-
-                $this->emDebug("");
-                $bucket = $this->getBucket($field);
-
-                $this->emDebug("Field Name: $field");
-
-                if (!is_null($bucket) AND !empty($field)) {
-                    // check if files still exist in bucket.
-                    $prefix = $this->getFullPrefix($filesREDCap[0]);
-                    $GCPFiles = $this->getPrefixObjects($bucket, $prefix);
-                    // repeat_instances use case pull file for current instance.
-                    $files = array_intersect($filesREDCap, $GCPFiles);
-                    foreach ($files as $file) {
-                        $links[$field][$file] = '';
-//                        if ($this->isLinksDisabled()) {
-                        $links[$field][$file] = '';
-//                        } else {
-//                            $links[$field][$file] = $this->getGoogleStorageSignedUrl($bucket, trim($file));
-//                        }
-                        if (isset($filesPath[$field])) {
-                            $filesPath[$field] .= ',' . $file;
-                        } else {
-                            $filesPath[$field] = $file;
-                        }
-                    }
-                }elseif(is_null($bucket)){
-                    $this->emDebug("Bucket is null for $field");
+            $listed = array();
+            foreach ($this->getStoredPaths($field) as $path) {
+                if (!$this->pathBelongsToContext($field, $path)) {
+                    continue;
+                }
+                $prefix = $this->getFullPrefix($path);
+                if (!isset($listed[$prefix])) {
+                    $listed[$prefix] = $this->getPrefixObjects($bucket, $prefix);
+                }
+                if (in_array($path, $listed[$prefix], true)) {
+                    $links[$field][$path] = '';
                 }
             }
         }
-        $this->setFilesPath($filesPath);
         $this->setDownloadLinks($links);
+    }
+
+    /**
+     * The project uses its own service account and buckets. Staff may open files stored before the configured prefix
+     * was changed; survey respondents only files under the current one.
+     */
+    private function isConfiguredPrefix($field, $prefix)
+    {
+        return empty($this->uploadContext['s']) || $prefix === (string)$this->getFieldBucketPrefix($field);
     }
 
     public function buildUploadPath($prefix, $fieldName, $fileName, $recordId, $eventId, $instanceId)
@@ -308,7 +278,7 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
         $prefix = $prefix != '' ? $prefix . '/' : '';
 
         if ($this->getProject()->longitudinal) {
-            return $prefix . $recordId . '/' . $fieldName . '/' . \REDCap::getEventNames($eventId) . '/' . $instanceId . '/' . $fileName;
+            return $prefix . $recordId . '/' . $fieldName . '/' . $this->getUploadEventName($eventId) . '/' . $instanceId . '/' . $fileName;
         }
         if (!empty($this->getProject()->RepeatingFormsEvents)) {
             return $prefix . $recordId . '/' . $fieldName . '/' . $instanceId . '/' . $fileName;

@@ -12,18 +12,22 @@ $this->emLog('inside src/client.php');
 
 <script src="<?php echo $this->getUrl('assets/js/client.js') ?>"></script>
 <script>
-    GoogleStorageModule.Client.fields = <?php echo json_encode($this->getFields()); ?>;
-    GoogleStorageModule.Client.downloadLinks = <?php echo !is_null($this->getDownloadLinks()) ? json_encode($this->getDownloadLinks()) : []; ?>;
-    GoogleStorageModule.Client.filesPath = <?php echo !is_null($this->getFilesPath()) ? json_encode($this->getFilesPath()) : []; ?>;
-    GoogleStorageModule.Client.getSignedURLAjax = "<?php echo $this->getUrl('ajax/get_signed_url.php', true, true) . '&pid=' . $this->getProjectId() ?>"
-    GoogleStorageModule.Client.saveRecordURLAjax = "<?php echo $this->getUrl('ajax/save_record.php', true, true) . '&pid=' . $this->getProjectId() ?>"
-    GoogleStorageModule.Client.recordId = "<?php echo $this->getRecordId() ?: '' ?>"
-    GoogleStorageModule.Client.eventId = "<?php echo $this->getEventId() ?>"
-    GoogleStorageModule.Client.instanceId = "<?php echo $this->getInstanceId() ?>"
-    GoogleStorageModule.Client.isSurvey = "<?php echo $this->isSurvey() ? true : false ?>"
-    GoogleStorageModule.Client.isAutoSaveDisabled = "<?php echo $this->isAutoSaveDisabled() ? true : false ?>"
-    GoogleStorageModule.Client.isLinkDisabled = "<?php echo $this->isLinksDisabled() ?>"
-    GoogleStorageModule.Client.csrfToken = "<?php echo \System::getCsrfToken() ?>"
+    <?php
+    $flags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
+    // Surveys have no REDCap login, so they use the no-login URL; forms use the normal one. Both need the token.
+    $settings = [
+        'fields' => $this->getUploadFields($this->uploadContext['f']),
+        'downloadLinks' => (object)$this->getDownloadLinks(),
+        'getSignedURLAjax' => $this->getUrl('ajax/get_signed_url.php', $this->isSurvey(), $this->isSurvey()),
+        'saveRecordURLAjax' => $this->getUrl('ajax/save_record.php', $this->isSurvey(), $this->isSurvey()),
+        'uploadToken' => $this->makeUploadToken($this->uploadContext),
+        'canUpload' => $this->isSurvey() || $this->userMayUpload($this->uploadContext['f']),
+        'isSurvey' => $this->isSurvey(),
+        'isAutoSaveDisabled' => $this->isAutoSaveDisabled(),
+        'isLinkDisabled' => $this->isLinksDisabled(),
+    ];
+    ?>
+    Object.assign(GoogleStorageModule.Client, <?php echo json_encode($settings, $flags) ?>);
     window.addEventListener("load",
         function () {
             setTimeout(function () {

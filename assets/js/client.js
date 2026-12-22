@@ -4,17 +4,16 @@ GoogleStorageModule.Client = {
     contentType: '',
     getSignedURLAjax: '',
     saveRecordURLAjax: '',
-    recordId: '',
-    eventId: '',
-    instanceId: '',
     downloadLinks: [],
     form: [],
     fields: [],
-    filesPath: {},
+    // field -> {path: ticket}. The server signs a ticket for every upload; only ticketed files can be saved.
+    uploaded: {},
+    uploadToken: '',
+    canUpload: false,
     isSurvey: false,
     isLinkDisabled: false,
     isAutoSaveDisabled: false,
-    csrfToken: '',
     decode_object: function (obj) {
         try {
             // parse text to json object
@@ -46,6 +45,25 @@ GoogleStorageModule.Client = {
         var txt = document.createElement("textarea");
         txt.innerHTML = input;
         return txt.value;
+    },
+    // Add paths to the field's value. Save responses can arrive out of order, so never replace what is there.
+    mergePaths: function (field, value) {
+        var $input = jQuery("input[name=" + field + "]");
+        var paths = (($input.val() || '') + ',' + (value || '')).split(',').filter(function (p, i, all) {
+            return p !== '' && all.indexOf(p) === i;
+        });
+        $input.val(paths.join(','));
+    },
+    esc: function (text) {
+        return $('<div>').text(text).html().replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    },
+    showError: function (request) {
+        var message = 'The request could not be completed. Please try again.';
+        try {
+            message = GoogleStorageModule.Client.decode_object(request.responseText).message || message;
+        } catch (e) {
+        }
+        alert(message);
     },
     init: function () {
 
@@ -89,25 +107,25 @@ GoogleStorageModule.Client = {
         window.history.pushState({path: temp}, '', temp);
 
     },
-    saveRecord: function (path) {
+    saveRecord: function (path, field) {
         $.ajax({
             // Your server script to process the upload
             url: GoogleStorageModule.Client.saveRecordURLAjax,
-            type: 'GET',
+            type: 'POST',
 
             // Form data
             data: {
-                'record_id': GoogleStorageModule.Client.recordId,
-                'event_id': GoogleStorageModule.Client.eventId,
-                'instance_id': GoogleStorageModule.Client.instanceId,
-                'files_path': JSON.stringify(GoogleStorageModule.Client.filesPath),
-                'redcap_csrf_token': GoogleStorageModule.Client.csrfToken
+                'upload_token': GoogleStorageModule.Client.uploadToken,
+                'field_name': field,
+                'path': path,
+                'ticket': GoogleStorageModule.Client.uploaded[field][path]
             },
             success: function (temp) {
                 var response = GoogleStorageModule.Client.decode_object(temp)
                 if (response.status === 'success') {
                     GoogleStorageModule.Client.downloadLinks = response.links
-                    GoogleStorageModule.Client.processFields(path);
+                    GoogleStorageModule.Client.mergePaths(field, response.value);
+                    GoogleStorageModule.Client.processFields(path, field);
 
                     // change few parameter to let redcap save existing record
                     record_exists = 1;
@@ -118,13 +136,17 @@ GoogleStorageModule.Client = {
             complete: function () {
                 $(".btn-primaryrc").removeAttr('disabled')
             },
-            error: function (request, error) {
-                alert("Request: " + JSON.stringify(request));
+            error: function (request) {
+                GoogleStorageModule.Client.showError(request);
             }
         });
     },
-    processFields: function (path) {
+    processFields: function (path, field) {
         for (var prop in GoogleStorageModule.Client.fields) {
+            // after an upload, only refresh the field it belongs to
+            if (path !== undefined && prop !== field) {
+                continue;
+            }
             $elem = jQuery("input[name=" + prop + "]").attr('type', 'hidden');
             var files = GoogleStorageModule.Client.downloadLinks[prop];
 
@@ -140,9 +162,9 @@ GoogleStorageModule.Client = {
                         //     $links.append('<div id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '"><div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '">' + file + '</div> <a  data-field-name="' + prop + '" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '" data-file-name="' + file + '" class="get-download-link btn btn-primary btn-sm" href="#">Get Download Link</a><br></div>')
                         // }
                         if (GoogleStorageModule.Client.isLinkDisabled) {
-                            $links.append('<div id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '"><div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '">' + file + '</div></div>')
+                            $links.append('<div id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '"><div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '">' + GoogleStorageModule.Client.esc(file) + '</div></div>')
                         } else {
-                            $links.append('<div id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '"><div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '">' + file + '</div> <a  data-field-name="' + prop + '" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '" data-file-name="' + file + '" class="get-download-link btn btn-primary btn-sm" href="#">Get Download Link</a><br></div>')
+                            $links.append('<div id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '"><div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '">' + GoogleStorageModule.Client.esc(file) + '</div> <a  data-field-name="' + prop + '" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(file) + '" data-file-name="' + GoogleStorageModule.Client.esc(file) + '" class="get-download-link btn btn-primary btn-sm" href="#">Get Download Link</a><br></div>')
                         }
 
                     }
@@ -150,19 +172,19 @@ GoogleStorageModule.Client = {
                     // if path is defined this mean the function was called after upload is complete. then we need to replace only the progress bar that completed.
                 } else {
                     // if download links are disable
-                    if ((files !== undefined && files[path] != '')) {
-                        $("#" + GoogleStorageModule.Client.convertPathToASCII(path)).html('<a class="google-storage-link" target="_blank" href="' + files[path] + '">' + path + '</a><br>')
+                    if (files !== undefined && files[path]) {
+                        $("#" + GoogleStorageModule.Client.convertPathToASCII(path)).html('<a class="google-storage-link" target="_blank" href="' + files[path] + '">' + GoogleStorageModule.Client.esc(path) + '</a><br>')
                     } else {
                         if (GoogleStorageModule.Client.isLinkDisabled) {
-                            $("#" + GoogleStorageModule.Client.convertPathToASCII(path)).html('<div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '">' + path + '</div><br>')
+                            $("#" + GoogleStorageModule.Client.convertPathToASCII(path)).html('<div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '">' + GoogleStorageModule.Client.esc(path) + '</div><br>')
                         } else {
-                            $("#" + GoogleStorageModule.Client.convertPathToASCII(path)).html('<div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '">' + path + '</div><a  data-field-name="' + prop + '" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '" data-file-name="' + path + '" class="get-download-link btn btn-primary btn-sm" href="#">Get Download Link</a><br>')
+                            $("#" + GoogleStorageModule.Client.convertPathToASCII(path)).html('<div class="file-name" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '">' + GoogleStorageModule.Client.esc(path) + '</div><a  data-field-name="' + prop + '" data-file-id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '" data-file-name="' + GoogleStorageModule.Client.esc(path) + '" class="get-download-link btn btn-primary btn-sm" href="#">Get Download Link</a><br>')
                         }
                     }
                 }
             }
             // only add form in the first time.
-            if (path === undefined) {
+            if (path === undefined && GoogleStorageModule.Client.canUpload) {
                 $('<form class="google-storage-form" enctype="multipart/form-data"><input multiple class="google-storage-field" data-field="' + prop + '" type="file"/></form>').insertAfter($elem)
             }
 
@@ -189,22 +211,24 @@ GoogleStorageModule.Client = {
         $.ajax({
             // Your server script to process the upload
             url: GoogleStorageModule.Client.getSignedURLAjax,
-            type: 'GET',
+            type: 'POST',
 
             // Form data
             data: {
+                'upload_token': GoogleStorageModule.Client.uploadToken,
                 'file_name': file_name,
                 'field_name': field_name,
+                'ticket': (GoogleStorageModule.Client.uploaded[field_name] || {})[file_name],
                 'action': 'download'
             },
             success: function (temp) {
                 var response = GoogleStorageModule.Client.decode_object(temp)
                 if (response.status === 'success') {
-                    $("#" + id).html('<a target="_blank" href="' + response.link + '">' + file_name + '</a>')
+                    $("#" + id).empty().append($('<a target="_blank">').attr('href', response.link).text(file_name))
                 }
             },
-            error: function (request, error) {
-                alert("Request: " + JSON.stringify(request));
+            error: function (request) {
+                GoogleStorageModule.Client.showError(request);
             }
         });
     },
@@ -212,36 +236,35 @@ GoogleStorageModule.Client = {
         $.ajax({
             // Your server script to process the upload
             url: GoogleStorageModule.Client.getSignedURLAjax,
-            type: 'GET',
+            type: 'POST',
 
             // Form data
             data: {
+                'upload_token': GoogleStorageModule.Client.uploadToken,
                 'content_type': type,
                 'file_name': name,
                 'field_name': field,
-                'record_id': GoogleStorageModule.Client.recordId,
-                'event_id': GoogleStorageModule.Client.eventId,
-                'instance_id': GoogleStorageModule.Client.instanceId,
                 'action': 'upload'
             },
             success: function (temp) {
                 var response = GoogleStorageModule.Client.decode_object(temp)
                 if (response.status === 'success') {
-                    GoogleStorageModule.Client.uploadFile(response.url, type, file, response.path, field)
+                    GoogleStorageModule.Client.uploadFile(response.url, response.content_type, file, response.path, field, response.ticket)
                 }
             },
-            error: function (request, error) {
-                alert("Request: " + JSON.stringify(request));
+            error: function (request) {
+                GoogleStorageModule.Client.showError(request);
             }
         });
     },
     convertPathToASCII: function (path) {
-        return path
+        // element id: one per path (a sum of the character codes collides for similar names)
+        return 'gs-' + path
             .split('')
-            .map(x => x.charCodeAt(0))
-            .reduce((a, b) => a + b);
+            .map(x => x.charCodeAt(0).toString(16))
+            .join('-');
     },
-    uploadFile: function (url, type, file, path, field) {
+    uploadFile: function (url, type, file, path, field, ticket) {
 
         $.ajax({
             // Your server script to process the upload
@@ -263,31 +286,23 @@ GoogleStorageModule.Client = {
 
             beforeSend: function () {
                 if ($('#' + GoogleStorageModule.Client.convertPathToASCII(path)).length) {
-                    $('#' + GoogleStorageModule.Client.convertPathToASCII(path)).html('<progress data-name="' + file.name + '"></progress>' + file.name + '<span data-name="' + file.name + '"> <i class="fas fa-window-close"></i></span><br></div>')
+                    $('#' + GoogleStorageModule.Client.convertPathToASCII(path)).html('<progress data-name="' + GoogleStorageModule.Client.esc(file.name) + '"></progress>' + GoogleStorageModule.Client.esc(file.name) + '<span data-name="' + GoogleStorageModule.Client.esc(file.name) + '"> <i class="fas fa-window-close"></i></span><br></div>')
                 } else {
-                    $('<div id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '"><progress data-name="' + file.name + '"></progress>' + file.name + '<span data-name="' + file.name + '"> <i class="fas fa-window-close"></i></span><br></div>').insertAfter(GoogleStorageModule.Client.form);
+                    $('<div id="' + GoogleStorageModule.Client.convertPathToASCII(path) + '"><progress data-name="' + GoogleStorageModule.Client.esc(file.name) + '"></progress>' + GoogleStorageModule.Client.esc(file.name) + '<span data-name="' + GoogleStorageModule.Client.esc(file.name) + '"> <i class="fas fa-window-close"></i></span><br></div>').insertAfter(GoogleStorageModule.Client.form);
                 }
             },
             complete: function (xhr, status) {
                 if (status == 'success') {
-                    if (GoogleStorageModule.Client.filesPath[field] === undefined || GoogleStorageModule.Client.filesPath[field] === '') {
-                        GoogleStorageModule.Client.filesPath = {
-                            [field]: path
-                        }
-                    } else {
-                        // only attach if file is new file
-                        if (GoogleStorageModule.Client.filesPath[field].indexOf(path) !== false) {
-                            GoogleStorageModule.Client.filesPath[field] += ',' + path
-                        }
-                    }
-                    // make sure to set the value in case user clicked default save button .
-                    jQuery("input[name=" + field + "]").val(GoogleStorageModule.Client.filesPath[field]);
+                    GoogleStorageModule.Client.uploaded[field] = GoogleStorageModule.Client.uploaded[field] || {};
+                    GoogleStorageModule.Client.uploaded[field][path] = ticket;
+                    // Add to the value in case the user submits the form; never drop what is already stored.
+                    GoogleStorageModule.Client.mergePaths(field, path);
 
                     // do not save for surveys
                     if (GoogleStorageModule.Client.isAutoSaveDisabled == false) {
-                        GoogleStorageModule.Client.saveRecord(path);
+                        GoogleStorageModule.Client.saveRecord(path, field);
                     } else {
-                        GoogleStorageModule.Client.processFields(path);
+                        GoogleStorageModule.Client.processFields(path, field);
                     }
 
                 }
