@@ -174,7 +174,13 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
 
     public function redcap_survey_page_top($project_id, $record, $instrument, $event_id, $group_id = null, $survey_hash = null, $response_id = null, $repeat_instance = 1)
     {
-        $this->renderUploadClient($this->getSurveyRecord($record, $survey_hash), $instrument, $event_id, $repeat_instance, true);
+        try {
+            $recordId = $this->getSurveyRecord($record, $survey_hash);
+        } catch (\Throwable $e) {
+            $this->emError($e->getMessage());
+            return;
+        }
+        $this->renderUploadClient($recordId, $instrument, $event_id, $repeat_instance, true);
     }
 
     /**
@@ -207,7 +213,8 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
             ];
             $this->prepareDownloadLinks();
             $this->includeFile("src/client.php");
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            // Never break the form or survey page.
             $this->emError($e->getMessage());
         }
     }
@@ -241,14 +248,16 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
     public function prepareDownloadLinks()
     {
         $links = array();
-        foreach ($this->getUploadFields($this->uploadContext['f']) as $field => $bucketName) {
+        $fields = $this->getUploadFields($this->uploadContext['f']);
+        $stored = $this->getStoredPathsOf(array_keys($fields));
+        foreach ($fields as $field => $bucketName) {
             $bucket = $this->getBucket($field);
             if (is_null($bucket)) {
                 $this->emDebug("Bucket is null for $field");
                 continue;
             }
             $listed = array();
-            foreach ($this->getStoredPaths($field) as $path) {
+            foreach ($stored[$field] as $path) {
                 if (!$this->pathBelongsToContext($field, $path)) {
                     continue;
                 }

@@ -6,7 +6,7 @@ $this->emLog('inside src/client.php');
 ?>
 <!-- Warning dialog -->
 <div id="upload-dialog" style="top: 10% !important; display: none"
-     title="Upload Complete">File <strong id="uploaded-file-name"></strong> uploaded successfully
+     title="File upload">File <strong id="uploaded-file-name"></strong> uploaded successfully
 </div>
 <!-- END Warning dialog -->
 
