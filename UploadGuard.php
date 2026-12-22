@@ -141,7 +141,8 @@ trait UploadGuard
     public function getUploadFields($instrument)
     {
         $formFields = $this->getProject()->forms[$instrument]['fields'] ?? [];
-        return array_intersect_key($this->getFields(), $formFields);
+        // Null when the module is on but the project is not configured yet.
+        return array_intersect_key($this->getFields() ?? [], $formFields);
     }
 
     /** The requested field, only if it is an upload field on the token's instrument. */
@@ -163,10 +164,9 @@ trait UploadGuard
         }
         // A private survey link already belongs to a record; the hook passes null until the page is submitted.
         // participant_email is null only for the public survey link.
-        $q = db_query("select r.record from redcap_surveys_participants p
-                       join redcap_surveys_response r on r.participant_id = p.participant_id
-                       where p.hash = ? and p.participant_email is not null limit 1", [(string)$surveyHash]);
-        $row = $q ? db_fetch_assoc($q) : null;
+        $row = $this->query("select r.record from redcap_surveys_participants p
+                             join redcap_surveys_response r on r.participant_id = p.participant_id
+                             where p.hash = ? and p.participant_email is not null limit 1", [(string)$surveyHash])->fetch_assoc();
         return !empty($row) && (string)$row['record'] !== '' ? (string)$row['record'] : null;
     }
 
@@ -201,9 +201,10 @@ trait UploadGuard
     }
 
     /**
-     * Split an object path built by buildUploadPath(). Null when it does not have that structure.
-     * Older files may use the layout from before events or repeating forms were turned on, so each is tried.
-     * @return array|null prefix, record, event, instance, file
+     * Split an object path built by buildUploadPath(). Empty when it does not have that structure.
+     * Older files may use the layout from before events or repeating forms were turned on. A path can fit more than
+     * one layout, for example when a record has the same name as the field, so every match is returned.
+     * @return array[] each with prefix, record, event, instance, file
      */
     private function parseObjectPath($field, $path)
     {
@@ -211,7 +212,7 @@ trait UploadGuard
         $file = array_pop($parts);
         // Daily upload logs sit next to the files and list other paths.
         if ((string)$file === '' || preg_match('/^\d{4}-\d{2}-\d{2}\.log$/', $file)) {
-            return null;
+            return [];
         }
         $layouts = [0];
         if (!empty($this->getProject()->RepeatingFormsEvents)) {
@@ -220,12 +221,13 @@ trait UploadGuard
         if ($this->getProject()->longitudinal) {
             $layouts = [2, 1, 0];
         }
+        $matches = [];
         foreach ($layouts as $folders) {
             $at = count($parts) - $folders - 1; // position of the field name
             if ($at < 1 || $parts[$at] !== $field) {
                 continue;
             }
-            return [
+            $matches[] = [
                 'prefix' => implode('/', array_slice($parts, 0, $at - 1)),
                 'record' => $parts[$at - 1],
                 'event' => $folders === 2 ? $parts[$at + 1] : null,
@@ -233,20 +235,40 @@ trait UploadGuard
                 'file' => $file,
             ];
         }
-        return null;
+        return $matches;
+    }
+
+    /** Whether the path is under the folders this field is set to use now. */
+    private function hasConfiguredPrefix($field, $path)
+    {
+        foreach ($this->parseObjectPath($field, $path) as $parsed) {
+            if ($this->isConfiguredPrefix($field, $parsed['prefix'])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Whether a path stored on the record really belongs to it (or, for staff, to a record they can open). */
     private function pathBelongsToContext($field, $path)
     {
-        $parsed = $this->parseObjectPath($field, $path);
-        if ($parsed === null || !$this->isConfiguredPrefix($field, $parsed['prefix'])) {
+        if (!$this->hasConfiguredPrefix($field, $path)) {
             return false;
         }
         // Uploaded on the public survey link before the record had its final id.
         if ($this->isClaimedByContext($field, $path)) {
             return true;
         }
+        foreach ($this->parseObjectPath($field, $path) as $parsed) {
+            if ($this->isConfiguredPrefix($field, $parsed['prefix']) && $this->foldersBelongToContext($parsed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function foldersBelongToContext(array $parsed)
+    {
         $context = $this->uploadContext;
         $sameRecord = (string)$parsed['record'] === (string)$context['r'];
         if (!empty($context['s'])) {
@@ -275,34 +297,49 @@ trait UploadGuard
         }
     }
 
-    /**
-     * When a survey is submitted, tie its temporary uploads to the saved record. The first record to store a path
-     * keeps it; the path holds a random part only that respondent's page received.
-     */
+    /** Runs after a form or survey is saved. */
     public function redcap_save_record($project_id, $record, $instrument, $event_id, $group_id = null, $survey_hash = null, $response_id = null, $repeat_instance = 1)
     {
         try {
-            if ((string)$survey_hash === '' || empty($this->getUploadFields($instrument))) {
+            $fields = $this->getUploadFields($instrument);
+            $isSurvey = (string)$survey_hash !== '';
+            if (empty($fields)) {
                 return;
             }
-            $this->uploadContext = ['r' => (string)$record, 'e' => (int)$event_id, 'f' => $instrument, 'i' => max(1, (int)$repeat_instance), 's' => 1];
-            foreach ($this->getUploadFields($instrument) as $field => $bucket) {
-                foreach ($this->getStoredPaths($field) as $path) {
-                    $parsed = $this->parseObjectPath($field, $path);
-                    if ($parsed === null || $parsed['record'] === (string)$record) {
-                        continue;
+            $this->uploadContext = ['r' => (string)$record, 'e' => (int)$event_id, 'f' => $instrument, 'i' => max(1, (int)$repeat_instance), 's' => $isSurvey ? 1 : 0];
+            foreach ($this->getStoredPathsOf(array_keys($fields)) as $field => $paths) {
+                foreach ($paths as $path) {
+                    if ($isSurvey) {
+                        $this->claimTemporaryUpload($field, $path);
                     }
-                    $this->withUploadLock('claim|' . $path, function () use ($field, $path, $record) {
-                        if ($this->findUploadLog('gs-temporary-upload', $field, $path) && !$this->findUploadLog('gs-claimed-upload', $field, $path)) {
-                            $this->log('gs-claimed-upload', ['gs_field' => $field, 'gs_path' => $path, 'gs_owner' => $this->uploadOwner()]);
-                        }
-                    });
+                    $this->finishUpload($field, $path);
                 }
             }
         } catch (\Throwable $e) {
-            // Never break a survey submission.
+            // Never break a form or survey submission.
             $this->emError($e->getMessage());
         }
+    }
+
+    /**
+     * Tie a temporary upload to the saved record. The first record to store a path keeps it; the path holds a
+     * random part only that respondent's page received.
+     */
+    private function claimTemporaryUpload($field, $path)
+    {
+        if (in_array((string)$this->uploadContext['r'], array_column($this->parseObjectPath($field, $path), 'record'), true)) {
+            return;
+        }
+        $this->withUploadLock('claim|' . $path, function () use ($field, $path) {
+            if ($this->findUploadLog('gs-temporary-upload', $field, $path) && !$this->findUploadLog('gs-claimed-upload', $field, $path)) {
+                $this->log('gs-claimed-upload', ['gs_field' => $field, 'gs_path' => $path, 'gs_owner' => $this->uploadOwner()]);
+            }
+        });
+    }
+
+    /** For a module that still has to do something with an uploaded file once its path is saved. */
+    private function finishUpload($field, $path)
+    {
     }
 
     private function uploadOwner()
@@ -328,14 +365,14 @@ trait UploadGuard
     private function withUploadLock($name, callable $callback)
     {
         $lock = 'gs_' . md5($this->PREFIX . '|' . $this->getProjectId() . '|' . $name);
-        $row = db_fetch_row(db_query('select get_lock(?, 20)', [$lock]));
-        if ((int)($row[0] ?? 0) !== 1) {
+        $row = $this->query('select get_lock(?, 20) as locked', [$lock])->fetch_assoc();
+        if ((int)($row['locked'] ?? 0) !== 1) {
             throw new \Exception('Could not lock the upload field');
         }
         try {
             return $callback();
         } finally {
-            db_query('select release_lock(?)', [$lock]);
+            $this->query('select release_lock(?)', [$lock]);
         }
     }
 
@@ -347,20 +384,30 @@ trait UploadGuard
     /** Paths stored in the field for the token's record, event and instance. */
     private function getStoredPaths($field)
     {
+        return $this->getStoredPathsOf([$field])[$field];
+    }
+
+    /** The same for several fields, with one read of the record. */
+    private function getStoredPathsOf(array $fields)
+    {
         $context = $this->uploadContext;
         $data = \REDCap::getData(['project_id' => $this->getProjectId(), 'return_format' => 'array',
-            'records' => [$context['r']], 'events' => $context['e'], 'fields' => [\REDCap::getRecordIdField(), $field]]);
+            'records' => [$context['r']], 'events' => $context['e'], 'fields' => array_merge([\REDCap::getRecordIdField()], $fields)]);
         $record = $data[$context['r']] ?? [];
         $form = $context['f'];
         $project = $this->getProject();
         if ($project->isRepeatingForm($context['e'], $form)) {
-            $value = $record['repeat_instances'][$context['e']][$form][$context['i']][$field] ?? '';
+            $values = $record['repeat_instances'][$context['e']][$form][$context['i']] ?? [];
         } elseif ($project->isRepeatingEvent($context['e'])) {
-            $value = $record['repeat_instances'][$context['e']][''][$context['i']][$field] ?? '';
+            $values = $record['repeat_instances'][$context['e']][''][$context['i']] ?? [];
         } else {
-            $value = $record[$context['e']][$field] ?? '';
+            $values = $record[$context['e']] ?? [];
         }
-        return array_values(array_filter(array_map('trim', explode(',', (string)$value)), 'strlen'));
+        $paths = [];
+        foreach ($fields as $field) {
+            $paths[$field] = array_values(array_filter(array_map('trim', explode(',', (string)($values[$field] ?? ''))), 'strlen'));
+        }
+        return $paths;
     }
 
     /** Resolve a requested download to an object path the caller may read. */
@@ -369,8 +416,7 @@ trait UploadGuard
         $path = is_string($path) ? trim($path) : '';
         if ($this->hasValidTicket($field, $path, $ticket)) {
             // The page may be older than the current folder settings.
-            $parsed = $this->parseObjectPath($field, $path);
-            if ($parsed !== null && $this->isConfiguredPrefix($field, $parsed['prefix'])) {
+            if ($this->hasConfiguredPrefix($field, $path)) {
                 return $path;
             }
         }
@@ -389,6 +435,9 @@ trait UploadGuard
         $path = $_POST['path'] ?? null;
         if (!$this->hasValidTicket($field, $path, $_POST['ticket'] ?? null)) {
             throw new UploadAccessException('This file was not uploaded from this page.');
+        }
+        if (!$this->hasConfiguredPrefix($field, $path)) {
+            throw new UploadAccessException('The folder settings of this field have changed. Please reload the page and upload the file again.');
         }
         return $path;
     }
