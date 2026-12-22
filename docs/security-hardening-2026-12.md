@@ -31,6 +31,17 @@ No bucket or CORS change is needed. The signing key comes from REDCap's own salt
 - Uploading to a second field no longer clears the module's list for the first.
 - Files on repeating forms are listed again, and the event folder uses the unique event name (it was `Array`).
 
+## Review follow-ups
+
+- Users in a Data Access Group can open files filed under another record only if that record exists in their group.
+  For a renamed record, or an older public survey upload, a user without a group limit has to fetch the file.
+- Files uploaded on the public survey link before the record has its id are tied to the record when the survey is
+  submitted (`redcap_save_record`, stored in the module log), so they stay available on later pages.
+- Saving a path is locked per field, and the page merges save responses, so parallel uploads all stay.
+- Files stored before repeating forms or events were turned on are still recognised.
+- The current folder settings apply to pages that are already open.
+- A configured prefix ending in `/` works on surveys.
+
 ## Known, not changed
 
 - With auto-save on, an upload on the **public** survey link is saved to a reserved record id, and submitting the

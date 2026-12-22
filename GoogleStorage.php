@@ -120,14 +120,10 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
             throw new UploadAccessException('Auto-save is turned off. Submit the form to save the file.');
         }
         $field = $this->requireUploadField($_POST['field_name'] ?? null);
-        $paths = $this->requireTicketedPaths($field, $_POST['files'] ?? null);
-        $current = (string)($_POST['current_path'] ?? '');
-        if (!in_array($current, $paths, true)) {
-            throw new UploadAccessException('This file was not uploaded from this page.');
-        }
-        $value = $this->saveUploadedPaths($field, $paths);
+        $path = $this->requireTicketedPath($field);
+        $value = $this->appendUploadedPath($field, $path);
         $this->prepareDownloadLinks();
-        $this->uploadLogFile($this->uploadActor(), $this->uploadContext['r'], $this->uploadContext['e'], $field, $current);
+        $this->uploadLogFile($this->uploadActor(), $this->uploadContext['r'], $this->uploadContext['e'], $field, $path);
         return array('status' => 'success', 'links' => $this->getDownloadLinks(), 'value' => $value);
     }
 
@@ -192,7 +188,8 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
             }
             // New respondent on the public survey link: auto-save needs a reserved record id. Without auto-save the
             // upload only needs its own folder, so don't use up record numbers.
-            if ($isSurvey && $recordId === null) {
+            $isNew = $isSurvey && $recordId === null;
+            if ($isNew) {
                 $recordId = $this->isAutoSaveDisabled()
                     ? 'new-' . bin2hex(random_bytes(8))
                     : \REDCap::reserveNewRecordId($this->getProjectId());
@@ -206,7 +203,7 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
             $this->setInstanceId(max(1, (int)$instanceId));
             $this->uploadContext = [
                 'r' => (string)$recordId, 'e' => (int)$eventId, 'f' => $instrument, 'i' => max(1, (int)$instanceId),
-                's' => $isSurvey ? 1 : 0, 'u' => $isSurvey ? '' : USERID,
+                's' => $isSurvey ? 1 : 0, 'n' => $isNew ? 1 : 0, 'u' => $isSurvey ? '' : USERID,
             ];
             $this->prepareDownloadLinks();
             $this->includeFile("src/client.php");
@@ -273,7 +270,7 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
      */
     private function isConfiguredPrefix($field, $prefix)
     {
-        return empty($this->uploadContext['s']) || $prefix === trim((string)$this->getFieldBucketPrefix($field), '/');
+        return empty($this->uploadContext['s']) || $prefix === (string)$this->getFieldBucketPrefix($field);
     }
 
     public function buildUploadPath($prefix, $fieldName, $fileName, $recordId, $eventId, $instanceId)

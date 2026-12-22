@@ -46,6 +46,14 @@ GoogleStorageModule.Client = {
         txt.innerHTML = input;
         return txt.value;
     },
+    // Add paths to the field's value. Save responses can arrive out of order, so never replace what is there.
+    mergePaths: function (field, value) {
+        var $input = jQuery("input[name=" + field + "]");
+        var paths = (($input.val() || '') + ',' + (value || '')).split(',').filter(function (p, i, all) {
+            return p !== '' && all.indexOf(p) === i;
+        });
+        $input.val(paths.join(','));
+    },
     esc: function (text) {
         return $('<div>').text(text).html().replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     },
@@ -109,14 +117,14 @@ GoogleStorageModule.Client = {
             data: {
                 'upload_token': GoogleStorageModule.Client.uploadToken,
                 'field_name': field,
-                'files': JSON.stringify(GoogleStorageModule.Client.uploaded[field]),
-                'current_path': path
+                'path': path,
+                'ticket': GoogleStorageModule.Client.uploaded[field][path]
             },
             success: function (temp) {
                 var response = GoogleStorageModule.Client.decode_object(temp)
                 if (response.status === 'success') {
                     GoogleStorageModule.Client.downloadLinks = response.links
-                    jQuery("input[name=" + field + "]").val(response.value);
+                    GoogleStorageModule.Client.mergePaths(field, response.value);
                     GoogleStorageModule.Client.processFields(path, field);
 
                     // change few parameter to let redcap save existing record
@@ -288,8 +296,7 @@ GoogleStorageModule.Client = {
                     GoogleStorageModule.Client.uploaded[field] = GoogleStorageModule.Client.uploaded[field] || {};
                     GoogleStorageModule.Client.uploaded[field][path] = ticket;
                     // Add to the value in case the user submits the form; never drop what is already stored.
-                    var $input = jQuery("input[name=" + field + "]");
-                    $input.val($input.val() ? $input.val() + ',' + path : path);
+                    GoogleStorageModule.Client.mergePaths(field, path);
 
                     // do not save for surveys
                     if (GoogleStorageModule.Client.isAutoSaveDisabled == false) {

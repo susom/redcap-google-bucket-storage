@@ -26,7 +26,7 @@ trait UploadGuard
     /** Page tokens live this long (seconds); the user reloads the page after that. */
     private static $UPLOAD_TOKEN_TTL = 43200;
 
-    /** @var array|null verified page context: r record, e event_id, f instrument, i instance, s survey, u user, x expiry */
+    /** @var array|null verified page context: r record, e event_id, f instrument, i instance, s survey, n new public response, u user, x expiry */
     private $uploadContext;
 
     private function uploadKey()
@@ -202,25 +202,38 @@ trait UploadGuard
 
     /**
      * Split an object path built by buildUploadPath(). Null when it does not have that structure.
+     * Older files may use the layout from before events or repeating forms were turned on, so each is tried.
      * @return array|null prefix, record, event, instance, file
      */
     private function parseObjectPath($field, $path)
     {
         $parts = explode('/', (string)$path);
         $file = array_pop($parts);
-        $event = $instance = null;
-        if ($this->getProject()->longitudinal) {
-            $instance = array_pop($parts);
-            $event = array_pop($parts);
-        } elseif (!empty($this->getProject()->RepeatingFormsEvents)) {
-            $instance = array_pop($parts);
-        }
         // Daily upload logs sit next to the files and list other paths.
-        if ((string)$file === '' || preg_match('/^\d{4}-\d{2}-\d{2}\.log$/', $file) || array_pop($parts) !== $field || empty($parts)) {
+        if ((string)$file === '' || preg_match('/^\d{4}-\d{2}-\d{2}\.log$/', $file)) {
             return null;
         }
-        $record = array_pop($parts);
-        return ['prefix' => implode('/', $parts), 'record' => $record, 'event' => $event, 'instance' => $instance, 'file' => $file];
+        $layouts = [0];
+        if (!empty($this->getProject()->RepeatingFormsEvents)) {
+            array_unshift($layouts, 1);
+        }
+        if ($this->getProject()->longitudinal) {
+            $layouts = [2, 1, 0];
+        }
+        foreach ($layouts as $folders) {
+            $at = count($parts) - $folders - 1; // position of the field name
+            if ($at < 1 || $parts[$at] !== $field) {
+                continue;
+            }
+            return [
+                'prefix' => implode('/', array_slice($parts, 0, $at - 1)),
+                'record' => $parts[$at - 1],
+                'event' => $folders === 2 ? $parts[$at + 1] : null,
+                'instance' => $folders > 0 ? end($parts) : null,
+                'file' => $file,
+            ];
+        }
+        return null;
     }
 
     /** Whether a path stored on the record really belongs to it (or, for staff, to a record they can open). */
@@ -229,6 +242,10 @@ trait UploadGuard
         $parsed = $this->parseObjectPath($field, $path);
         if ($parsed === null || !$this->isConfiguredPrefix($field, $parsed['prefix'])) {
             return false;
+        }
+        // Uploaded on the public survey link before the record had its final id.
+        if ($this->isClaimedByContext($field, $path)) {
+            return true;
         }
         $context = $this->uploadContext;
         $sameRecord = (string)$parsed['record'] === (string)$context['r'];
@@ -241,10 +258,85 @@ trait UploadGuard
         if ($sameRecord || self::isUploadSuperUser()) {
             return true;
         }
-        // Public survey uploads are filed under a reserved id, and records can be renamed, so staff may open a stored
-        // path of another record, but only one outside any Data Access Group limit.
-        return !\Records::recordExists($this->getProjectId(), $parsed['record'])
-            || $this->userMayAccessRecord($parsed['record'], $this->uploadUserRights());
+        // The folder can name another record (renamed record, older public survey upload). Users outside any Data
+        // Access Group can open every record anyway; for the others that record must exist in their own group.
+        $rights = $this->uploadUserRights();
+        return empty($rights['group_id'])
+            || (\Records::recordExists($this->getProjectId(), $parsed['record']) && $this->userMayAccessRecord($parsed['record'], $rights));
+    }
+
+    // ---- public survey uploads: temporary folder -> final record ------------------------------------------
+
+    /** Remember an upload made before the respondent's record had its final id. */
+    public function registerTemporaryUpload($field, $path)
+    {
+        if (!empty($this->uploadContext['n'])) {
+            $this->log('gs-temporary-upload', ['gs_field' => $field, 'gs_path' => $path]);
+        }
+    }
+
+    /**
+     * When a survey is submitted, tie its temporary uploads to the saved record. The first record to store a path
+     * keeps it; the path holds a random part only that respondent's page received.
+     */
+    public function redcap_save_record($project_id, $record, $instrument, $event_id, $group_id = null, $survey_hash = null, $response_id = null, $repeat_instance = 1)
+    {
+        try {
+            if ((string)$survey_hash === '' || empty($this->getUploadFields($instrument))) {
+                return;
+            }
+            $this->uploadContext = ['r' => (string)$record, 'e' => (int)$event_id, 'f' => $instrument, 'i' => max(1, (int)$repeat_instance), 's' => 1];
+            foreach ($this->getUploadFields($instrument) as $field => $bucket) {
+                foreach ($this->getStoredPaths($field) as $path) {
+                    $parsed = $this->parseObjectPath($field, $path);
+                    if ($parsed === null || $parsed['record'] === (string)$record) {
+                        continue;
+                    }
+                    $this->withUploadLock('claim|' . $path, function () use ($field, $path, $record) {
+                        if ($this->findUploadLog('gs-temporary-upload', $field, $path) && !$this->findUploadLog('gs-claimed-upload', $field, $path)) {
+                            $this->log('gs-claimed-upload', ['gs_field' => $field, 'gs_path' => $path, 'gs_owner' => $this->uploadOwner()]);
+                        }
+                    });
+                }
+            }
+        } catch (\Throwable $e) {
+            // Never break a survey submission.
+            $this->emError($e->getMessage());
+        }
+    }
+
+    private function uploadOwner()
+    {
+        $context = $this->uploadContext;
+        return json_encode([(string)$context['r'], (int)$context['e'], (int)$context['i']]);
+    }
+
+    private function findUploadLog($message, $field, $path)
+    {
+        $q = $this->queryLogs('select log_id, gs_owner where message = ? and project_id = ? and gs_field = ? and gs_path = ? limit 1',
+            [$message, $this->getProjectId(), $field, $path]);
+        return $q ? $q->fetch_assoc() : null;
+    }
+
+    private function isClaimedByContext($field, $path)
+    {
+        $claim = $this->findUploadLog('gs-claimed-upload', $field, $path);
+        return !empty($claim) && $claim['gs_owner'] === $this->uploadOwner();
+    }
+
+    /** Run $callback while no other request holds the same lock. */
+    private function withUploadLock($name, callable $callback)
+    {
+        $lock = 'gs_' . md5($this->PREFIX . '|' . $this->getProjectId() . '|' . $name);
+        $row = db_fetch_row(db_query('select get_lock(?, 20)', [$lock]));
+        if ((int)($row[0] ?? 0) !== 1) {
+            throw new \Exception('Could not lock the upload field');
+        }
+        try {
+            return $callback();
+        } finally {
+            db_query('select release_lock(?)', [$lock]);
+        }
     }
 
     private function getUploadEventName($eventId)
@@ -276,7 +368,11 @@ trait UploadGuard
     {
         $path = is_string($path) ? trim($path) : '';
         if ($this->hasValidTicket($field, $path, $ticket)) {
-            return $path;
+            // The page may be older than the current folder settings.
+            $parsed = $this->parseObjectPath($field, $path);
+            if ($parsed !== null && $this->isConfiguredPrefix($field, $parsed['prefix'])) {
+                return $path;
+            }
         }
         foreach ($this->getStoredPaths($field) as $stored) {
             // Older versions HTML-escaped file names before storing them.
@@ -287,29 +383,32 @@ trait UploadGuard
         throw new UploadAccessException('This file is not available from this page.');
     }
 
-    /**
-     * Uploaded paths posted by the page as {path: ticket}. Every one must carry a valid ticket.
-     * @return string[]
-     */
-    private function requireTicketedPaths($field, $files)
+    /** The uploaded path posted by the page; it must carry a valid ticket. */
+    private function requireTicketedPath($field)
     {
-        $files = is_string($files) ? json_decode($files, true) : null;
-        if (!is_array($files) || empty($files)) {
-            throw new UploadAccessException('No uploaded file to save.');
+        $path = $_POST['path'] ?? null;
+        if (!$this->hasValidTicket($field, $path, $_POST['ticket'] ?? null)) {
+            throw new UploadAccessException('This file was not uploaded from this page.');
         }
-        foreach ($files as $path => $ticket) {
-            if (!$this->hasValidTicket($field, (string)$path, $ticket)) {
-                throw new UploadAccessException('This file was not uploaded from this page.');
-            }
-        }
-        return array_map('strval', array_keys($files));
+        return $path;
     }
 
-    /** Save the field as stored paths + newly uploaded paths; nothing else on the record is written. */
-    private function saveUploadedPaths($field, array $paths)
+    /**
+     * Add one uploaded path to the field; nothing else on the record is written. Locked, so parallel uploads
+     * cannot overwrite each other.
+     */
+    private function appendUploadedPath($field, $path)
     {
         $context = $this->uploadContext;
-        $value = implode(',', array_unique(array_merge($this->getStoredPaths($field), $paths)));
+        return $this->withUploadLock(json_encode([$context['r'], $context['e'], $context['i'], $field]), function () use ($field, $path) {
+            return $this->saveFieldPaths($field, array_unique(array_merge($this->getStoredPaths($field), [$path])));
+        });
+    }
+
+    private function saveFieldPaths($field, array $paths)
+    {
+        $context = $this->uploadContext;
+        $value = implode(',', $paths);
         $data = [\REDCap::getRecordIdField() => $context['r'], $field => $value];
         $project = $this->getProject();
         if ($project->longitudinal) {

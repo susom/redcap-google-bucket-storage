@@ -14,6 +14,7 @@ try {
         $prefix = $module->getFieldBucketPrefix($fieldName);
         $path = $module->buildUploadPath($prefix, $fieldName, $fileName, $context['r'], $context['e'], $context['i']);
         $url = $module->getGoogleStorageSignedUploadUrl($module->getBucket($fieldName), $path, $contentType);
+        $module->registerTemporaryUpload($fieldName, $path);
         \REDCap::logEvent(($context['s'] ? '[survey-respondent]' : USERID) . " generated Upload signed URL for $path", '', null, $context['r'], $context['e']);
         echo htmlentities(json_encode(array('status' => 'success', 'url' => $url, 'path' => $path, 'content_type' => $contentType, 'ticket' => $module->makeUploadTicket($fieldName, $path)), JSON_THROW_ON_ERROR), ENT_QUOTES);
     } elseif ($action === 'download') {
