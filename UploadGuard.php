@@ -252,7 +252,9 @@ trait UploadGuard
     /** Whether a path stored on the record really belongs to it (or, for staff, to a record they can open). */
     private function pathBelongsToContext($field, $path)
     {
-        if (!$this->hasConfiguredPrefix($field, $path)) {
+        // This project made the path itself, so its folder was right then, even if the setting has changed since.
+        $uploadedHere = $this->wasUploadedHere($field, $path);
+        if (!$uploadedHere && !$this->hasConfiguredPrefix($field, $path)) {
             return false;
         }
         // Uploaded on the public survey link before the record had its final id.
@@ -260,10 +262,14 @@ trait UploadGuard
             return true;
         }
         // Only trust parses whose prefix the project actually uses (for staff, any older prefix too).
-        $trusted = array_values(array_filter($this->parseObjectPath($field, $path),
+        $parses = $this->parseObjectPath($field, $path);
+        $trusted = array_values(array_filter($parses,
             function ($parsed) use ($field) {
                 return $this->isConfiguredPrefix($field, $parsed['prefix']);
             }));
+        if (empty($trusted) && $uploadedHere) {
+            $trusted = $parses;
+        }
         // A path can fit more than one layout. If those readings disagree on which record owns the file
         // (for example when the field name also occurs as a record or event name), the path is ambiguous:
         // never accept whichever reading happens to grant access, or a user could reach another record's
@@ -279,6 +285,12 @@ trait UploadGuard
                 return true;
             }
         }
+        return false;
+    }
+
+    /** For a module that keeps a record of its own uploads. */
+    private function wasUploadedHere($field, $path)
+    {
         return false;
     }
 
