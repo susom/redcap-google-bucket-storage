@@ -29,9 +29,6 @@ trait UploadGuard
     /** @var array|null verified page context: r record, e event_id, f instrument, i instance, s survey, n new public response, u user, x expiry */
     private $uploadContext;
 
-    /** Guards against the stale-path cleanup re-save re-entering redcap_save_record. */
-    private $cleaningStalePaths = false;
-
     private function uploadKey()
     {
         $salt = (string)($GLOBALS['salt'] ?? '');
@@ -324,34 +321,13 @@ trait UploadGuard
             if (empty($fields)) {
                 return;
             }
-            if ($this->cleaningStalePaths) {
-                return;
-            }
             $this->uploadContext = ['r' => (string)$record, 'e' => (int)$event_id, 'f' => $instrument, 'i' => max(1, (int)$repeat_instance), 's' => $isSurvey ? 1 : 0];
             foreach ($this->getStoredPathsOf(array_keys($fields)) as $field => $paths) {
-                $kept = [];
                 foreach ($paths as $path) {
                     if ($isSurvey) {
                         $this->claimTemporaryUpload($field, $path);
                     }
-                    // Drop a path that no longer sits under a folder this field uses - the prefix was changed
-                    // after the file was uploaded, or a stale path was left in the field on a normal submit.
-                    // Such a path is rejected on download anyway, so it must not be persisted on the record.
-                    if (!$this->hasConfiguredPrefix($field, $path)) {
-                        $this->log('gs-dropped-stale-path', ['gs_field' => $field, 'gs_path' => $path]);
-                        continue;
-                    }
-                    $kept[] = $path;
                     $this->finishUpload($field, $path);
-                }
-                if (count($kept) !== count($paths)) {
-                    // Re-save the cleaned value. The guard stops this write from re-entering the hook.
-                    $this->cleaningStalePaths = true;
-                    try {
-                        $this->saveFieldPaths($field, array_values(array_unique($kept)));
-                    } finally {
-                        $this->cleaningStalePaths = false;
-                    }
                 }
             }
         } catch (\Throwable $e) {

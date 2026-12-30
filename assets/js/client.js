@@ -54,14 +54,6 @@ GoogleStorageModule.Client = {
         });
         $input.val(paths.join(','));
     },
-    // Drop a path the server rejected so it is not left in the field and saved on a normal submit.
-    removePath: function (field, value) {
-        var $input = jQuery("input[name=" + field + "]");
-        var paths = ($input.val() || '').split(',').filter(function (p) {
-            return p !== '' && p !== value;
-        });
-        $input.val(paths.join(','));
-    },
     esc: function (text) {
         return $('<div>').text(text).html().replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     },
@@ -145,9 +137,6 @@ GoogleStorageModule.Client = {
                 $(".btn-primaryrc").removeAttr('disabled')
             },
             error: function (request) {
-                // The server refused this path (e.g. the folder settings changed). Take it back out of the
-                // field so a later form submit cannot save a path that downloads will reject.
-                GoogleStorageModule.Client.removePath(field, path);
                 GoogleStorageModule.Client.showError(request);
             }
         });
