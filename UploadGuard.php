@@ -29,6 +29,9 @@ trait UploadGuard
     /** @var array|null verified page context: r record, e event_id, f instrument, i instance, s survey, n new public response, u user, x expiry */
     private $uploadContext;
 
+    /** Guards against the stale-path cleanup re-save re-entering redcap_save_record. */
+    private $cleaningStalePaths = false;
+
     private function uploadKey()
     {
         $salt = (string)($GLOBALS['salt'] ?? '');
@@ -259,8 +262,23 @@ trait UploadGuard
         if ($this->isClaimedByContext($field, $path)) {
             return true;
         }
-        foreach ($this->parseObjectPath($field, $path) as $parsed) {
-            if ($this->isConfiguredPrefix($field, $parsed['prefix']) && $this->foldersBelongToContext($parsed)) {
+        // Only trust parses whose prefix the project actually uses (for staff, any older prefix too).
+        $trusted = array_values(array_filter($this->parseObjectPath($field, $path),
+            function ($parsed) use ($field) {
+                return $this->isConfiguredPrefix($field, $parsed['prefix']);
+            }));
+        // A path can fit more than one layout. If those readings disagree on which record owns the file
+        // (for example when the field name also occurs as a record or event name), the path is ambiguous:
+        // never accept whichever reading happens to grant access, or a user could reach another record's
+        // file by storing a colliding path on a record they can open.
+        $records = array_unique(array_map(function ($parsed) {
+            return (string)$parsed['record'];
+        }, $trusted));
+        if (count($records) !== 1) {
+            return false;
+        }
+        foreach ($trusted as $parsed) {
+            if ($this->foldersBelongToContext($parsed)) {
                 return true;
             }
         }
@@ -306,13 +324,34 @@ trait UploadGuard
             if (empty($fields)) {
                 return;
             }
+            if ($this->cleaningStalePaths) {
+                return;
+            }
             $this->uploadContext = ['r' => (string)$record, 'e' => (int)$event_id, 'f' => $instrument, 'i' => max(1, (int)$repeat_instance), 's' => $isSurvey ? 1 : 0];
             foreach ($this->getStoredPathsOf(array_keys($fields)) as $field => $paths) {
+                $kept = [];
                 foreach ($paths as $path) {
                     if ($isSurvey) {
                         $this->claimTemporaryUpload($field, $path);
                     }
+                    // Drop a path that no longer sits under a folder this field uses - the prefix was changed
+                    // after the file was uploaded, or a stale path was left in the field on a normal submit.
+                    // Such a path is rejected on download anyway, so it must not be persisted on the record.
+                    if (!$this->hasConfiguredPrefix($field, $path)) {
+                        $this->log('gs-dropped-stale-path', ['gs_field' => $field, 'gs_path' => $path]);
+                        continue;
+                    }
+                    $kept[] = $path;
                     $this->finishUpload($field, $path);
+                }
+                if (count($kept) !== count($paths)) {
+                    // Re-save the cleaned value. The guard stops this write from re-entering the hook.
+                    $this->cleaningStalePaths = true;
+                    try {
+                        $this->saveFieldPaths($field, array_values(array_unique($kept)));
+                    } finally {
+                        $this->cleaningStalePaths = false;
+                    }
                 }
             }
         } catch (\Throwable $e) {
