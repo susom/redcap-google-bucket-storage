@@ -42,6 +42,15 @@ No bucket or CORS change is needed. The signing key comes from REDCap's own salt
 - The current folder settings apply to pages that are already open.
 - A configured prefix ending in `/` works on surveys.
 
+## Second review (2026-12-22)
+
+- **More than one layout can match a path** (a record named like the upload field). Each match is checked, not only
+  the first.
+- **A page open during a folder change** is told to reload when it tries to save, instead of storing a file that can
+  no longer be opened.
+- **Opening a form reads the record once**, not once per upload field.
+- An error in the module never stops the form or survey page.
+
 ## Known, not changed
 
 - With auto-save on, an upload on the **public** survey link is saved to a reserved record id, and submitting the
