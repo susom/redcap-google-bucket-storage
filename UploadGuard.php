@@ -484,6 +484,7 @@ trait UploadGuard
     private function saveFieldPaths($field, array $paths)
     {
         $context = $this->uploadContext;
+        $pid = $this->getProjectId();
         $value = implode(',', $paths);
         $data = [\REDCap::getRecordIdField() => $context['r'], $field => $value];
         $project = $this->getProject();
@@ -497,7 +498,20 @@ trait UploadGuard
             $data['redcap_repeat_instrument'] = '';
             $data['redcap_repeat_instance'] = $context['i'];
         }
-        $response = \REDCap::saveData($this->getProjectId(), 'json', json_encode([$data]));
+        if (empty($context['s']) && defined('USERID') && !\Records::recordExists($pid, $context['r'])) {
+            $allRights = \REDCap::getUserRights(USERID, $pid);
+            $rights = [];
+            if (is_array($allRights) && !empty($allRights)) {
+                $rights = $allRights[USERID] ?? $allRights[strtolower(USERID)] ?? reset($allRights);
+            }
+            if (is_array($rights) && !empty($rights['group_id'])) {
+                $dagName = \REDCap::getGroupNames(true, $rights['group_id']);
+                if (is_string($dagName) && $dagName !== '') {
+                    $data['redcap_data_access_group'] = $dagName;
+                }
+            }
+        }
+        $response = \REDCap::saveData($pid, 'json', json_encode([$data]));
         if (!empty($response['errors'])) {
             throw new \Exception(is_array($response['errors']) ? implode(',', $response['errors']) : $response['errors']);
         }
