@@ -141,28 +141,29 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
 
     private function uploadLogFile($userId, $recordId, $eventId, $field, $path)
     {
-        $logPath = $this->prepareLogPath($path);
-        $signedURL = $this->getGoogleStorageSignedUrl($this->getBucket($field), $logPath);
-        $uploadURL = $this->getGoogleStorageSignedUploadUrl($this->getBucket($field), $logPath, 'text/plain');
-        $content = file_get_contents($signedURL);
-        if ($content == false) {
-            $content = "user_id,record_id,event_name,field,path,created_at\n";
-        }
-        $eventName = $this->getProject()->getUniqueEventNames($eventId);
-        $content .= "$userId,$recordId,$eventName,$field,$path," . time() . "\n";
+        try {
+            $bucket = $this->getBucket($field);
+            if (!$bucket) {
+                $this->emError("Bucket is empty for upload log: $field");
+                return;
+            }
+            $logPath = $this->prepareLogPath($path);
+            $object = $bucket->object($logPath);
+            if ($object->exists()) {
+                $content = $object->downloadAsString();
+            } else {
+                $content = "user_id,record_id,event_name,field,path,created_at\n";
+            }
+            $eventName = $this->getProject()->getUniqueEventNames($eventId);
+            $content .= "$userId,$recordId,$eventName,$field,$path," . time() . "\n";
 
-        $curl = curl_init();
-        curl_setopt($curl, CURLOPT_URL, $uploadURL);
-        curl_setopt($curl, CURLOPT_TIMEOUT, 30);
-        curl_setopt($curl, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-        curl_setopt($curl, CURLOPT_HTTPHEADER, array('Content-Type: text/plain'));
-        curl_setopt($curl, CURLOPT_CUSTOMREQUEST, "PUT");
-        curl_setopt($curl, CURLOPT_POSTFIELDS, $content);
-        if ($response = curl_exec($curl) === false) {
-            throw new \LogicException(curl_error($curl));
+            $bucket->upload($content, [
+                'name' => $logPath,
+                'metadata' => ['contentType' => 'text/plain'],
+            ]);
+        } catch (\Throwable $e) {
+            $this->emError('Failed to write upload log: ' . $e->getMessage());
         }
-        curl_close($curl);
     }
 
     public function redcap_data_entry_form_top($project_id, $record, $instrument, $event_id, $group_id = null, $repeat_instance = 1)
@@ -308,6 +309,7 @@ class GoogleStorage extends \ExternalModules\AbstractExternalModule
         $url = $bucket->object($objectName)->signedUrl(new \DateTime('+ ' . $duration . ' seconds'),
             [
                 'version' => 'v4',
+                'responseDisposition' => 'attachment',
             ]);
         return $url;
     }
